@@ -1,288 +1,448 @@
-import os
+"""Brexit / FTSE graphical analysis pipeline.
+
+Loads equity index, LIBOR rate, REER, and Google Trends data, computes
+volatilities, and renders annotated time-series charts that mark Brexit
+announcement dates.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Mapping, Sequence
+
+import matplotlib.pyplot as plt
 import pandas as pd
 import yfinance as yf
-import datetime as dt
-import matplotlib.pyplot as plt
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+PROJECT_DIR: Final[Path] = Path(__file__).resolve().parent
+RAW_DATA_DIR: Final[Path] = PROJECT_DIR / "raw_data"
+OUTPUT_DIR: Final[Path] = PROJECT_DIR / "output_graph"
+
+WIDE_FIGSIZE: Final[tuple[int, int]] = (15, 5)
+ANNOUNCE_LINE_KW: Final[Mapping[str, object]] = {
+    "color": "red",
+    "ls": "dotted",
+}
+
+LIBOR_TENORS: Final[Mapping[str, str]] = {
+    "ON": "LIBORUSDON.csv",
+    "1M": "LIBORUSD1M.csv",
+    "3M": "LIBORUSD3M.csv",
+    "6M": "LIBORUSD6M.csv",
+    "12M": "LIBORUSD12M.csv",
+}
+LIBOR_COLORS: Final[Mapping[str, str]] = {
+    "ON": "blue",
+    "1M": "green",
+    "3M": "pink",
+    "6M": "yellow",
+    "12M": "grey",
+}
+
+EQUITY_TICKERS: Final[Mapping[str, str]] = {
+    "ftse": "^FTSE",
+    "s&p": "^GSPC",
+    "euro": "^STOXX50E",
+}
+EQUITY_DISPLAY_NAMES: Final[Mapping[str, str]] = {
+    "ftse": "FTSE 100",
+    "s&p": "S&P 500",
+    "euro": "EuroStoxx 50",
+}
+
+ANALYSIS_START_YEAR: Final[int] = 2016
+ANALYSIS_END_YEAR: Final[int] = 2021  # inclusive
+LIBOR_FILE_YEARS: Final[range] = range(2016, 2022)
+
+
+# ---------------------------------------------------------------------------
+# Types
+# ---------------------------------------------------------------------------
+
+# Each labelled series ships its DataFrame and a colour for plotting.
+LabelledSeries = Mapping[str, tuple[pd.DataFrame, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class TwoPanelLabels:
+    """Display labels for the two stacked panels of a multi-panel chart."""
+
+    suptitle: str
+    top: str
+    bottom: str
+
+
+# ---------------------------------------------------------------------------
+# Data loading & shaping
+# ---------------------------------------------------------------------------
 
 
 class DataProcessor:
-    def __init__(self, raw_data_folder_path, output_folder_path):
-        self.raw_data_folder_path = raw_data_folder_path
-        self.output_folder_path = output_folder_path
+    """Loads raw market data files and performs simple shaping operations."""
 
-    def get_raw_data(self, file_name):
-        """get raw dataframe by putting file name that under raw_data folder"""
-        try:
-            file_path = self.raw_data_folder_path + file_name
-            if file_name.split(".")[1] == "csv":
-                df = pd.read_csv(file_path)
-            elif file_name.split(".")[1] == "xlsx":
-                df = pd.read_excel(file_path)
-            else:
-                print("Please change raw data file to .csv or .xlsx")
-                return None
-            if "Date" in df.columns:
-                df["Date"] = pd.to_datetime(df["Date"])
-            elif "Month" in df.columns:
-                df["Date"] = pd.to_datetime(df["Month"], format="%Y-%m").add(
-                    pd.offsets.MonthEnd(0)
-                )
-                del df["Month"]
-            else:
-                print("Please change raw data file to .csv or .xlsx")
-                return None
-            df = df.sort_values(by="Date").reset_index(drop=True)
-            return df
-        except ImportError:
-            raise ImportError("Cannot get raw data from filename given")
+    def __init__(self, raw_data_dir: Path) -> None:
+        self.raw_data_dir = Path(raw_data_dir)
 
-    def get_multi_data(self, file_name):
-        """get multi files and clean raw data"""
-        df_all = []
-        for y in range(2016, 2022):
-            new_file_name = (
-                file_name.split(".")[0] + "-" + str(y) + "." + file_name.split(".")[1]
+    def load(self, file_name: str) -> pd.DataFrame:
+        """Load a raw CSV/XLSX file and return it sorted ascending by ``Date``.
+
+        Supports two on-disk schemas:
+          * a ``Date`` column directly parseable by ``pd.to_datetime``;
+          * a ``Month`` column in ``YYYY-MM`` format, snapped to month-end.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+            ValueError: If the file extension is unsupported or the schema is
+                missing both ``Date`` and ``Month`` columns.
+        """
+        path = self.raw_data_dir / file_name
+        if not path.exists():
+            raise FileNotFoundError(path)
+
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            df = pd.read_csv(path)
+        elif suffix == ".xlsx":
+            df = pd.read_excel(path)
+        else:
+            raise ValueError(
+                f"Unsupported file type {suffix!r}; expected .csv or .xlsx."
             )
-            df = self.get_raw_data(new_file_name)
-            df_all.append(df)
-        final_df = pd.concat(df_all)
-        final_df = final_df.sort_values(by="Date").reset_index(drop=True)
-        final_df["Close"] = (
-            final_df["Close"].str.split("%", n=1, expand=True)[0].astype(float)
-        )
-        return final_df
 
-    def generate_volatility(self, df):
-        """generate returns (volatility)"""
-        df["vol"] = ((df["Close"] / df["Close"].shift(1)) - 1).dropna(how="all") * 100
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"])
+        elif "Month" in df.columns:
+            df["Date"] = pd.to_datetime(df["Month"], format="%Y-%m") + pd.offsets.MonthEnd(0)
+            df = df.drop(columns=["Month"])
+        else:
+            raise ValueError(
+                f"{file_name!r} has neither a 'Date' nor a 'Month' column."
+            )
+
+        return df.sort_values("Date").reset_index(drop=True)
+
+    def load_multi_year(
+        self,
+        stem_with_suffix: str,
+        years: Sequence[int] = LIBOR_FILE_YEARS,
+    ) -> pd.DataFrame:
+        """Concatenate yearly slices (e.g. ``LIBORUSD1M-2016.csv``) into one frame.
+
+        ``Close`` values containing a trailing ``"%"`` are stripped and cast
+        to ``float``.
+        """
+        stem, suffix = Path(stem_with_suffix).stem, Path(stem_with_suffix).suffix
+        frames = [self.load(f"{stem}-{year}{suffix}") for year in years]
+        df = (
+            pd.concat(frames, ignore_index=True)
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
+        df["Close"] = df["Close"].astype(str).str.rstrip("%").astype(float)
         return df
 
-    def filter_dataframe(self, df, y_start, y_end=""):
-        """filter dataframe with given year"""
-        if not y_end:
-            y_end = y_start
-        df["Date"] = pd.to_datetime(df["Date"], format="%Y-%m-%d")
-        filter_df = df.loc[
-            (df["Date"] >= f"{y_start}-01-01") & (df["Date"] <= f"{y_end}-12-31")
-        ]
-        return filter_df
+
+def add_volatility(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with a ``vol`` column of percentage returns."""
+    out = df.copy()
+    out["vol"] = out["Close"].pct_change() * 100
+    return out
 
 
-class GraphGenerator:
-    def __init__(self, output_folder_path):
-        self.output_folder_path = output_folder_path
+def slice_by_year(
+    df: pd.DataFrame,
+    start_year: int,
+    end_year: int | None = None,
+) -> pd.DataFrame:
+    """Return rows whose ``Date`` falls in ``[start_year-01-01, end_year-12-31]``.
 
-    def generate_graph(self, line_input, df_announce, line_name, col_name, y="all"):
-        """generate individual graph with announcement mark date"""
-        plt.figure(figsize=(15, 5))
-        if isinstance(line_input, dict):
-            for item in line_input:
-                plt.plot(
-                    line_input[item][0]["Date"],
-                    line_input[item][0][col_name],
-                    label=item,
-                    color=line_input[item][1],
-                )
-            plt.legend()
-        else:
-            plt.plot(line_input["Date"], line_input[col_name])
-        for xc in df_announce["Date"]:
-            plt.axvline(x=xc, color="red", ls="dotted")
-        plt.title("Google search 'BREXIT'")
-        plt.savefig(
-            self.output_folder_path + line_name + "_" + col_name.lower() + "_" + str(y),
-            bbox_inches="tight",
+    If ``end_year`` is omitted, slices a single year.
+    """
+    end_year = start_year if end_year is None else end_year
+    lower = pd.Timestamp(start_year, 1, 1)
+    upper = pd.Timestamp(end_year, 12, 31)
+    mask = (df["Date"] >= lower) & (df["Date"] <= upper)
+    return df.loc[mask].copy()
+
+
+# ---------------------------------------------------------------------------
+# Plotting
+# ---------------------------------------------------------------------------
+
+
+def _save(fig: plt.Figure, output_dir: Path, name: str) -> Path:
+    """Save ``fig`` to ``output_dir/name.png`` with a tight bounding box."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / (name if Path(name).suffix else f"{name}.png")
+    fig.savefig(target, bbox_inches="tight")
+    plt.close(fig)
+    return target
+
+
+def _mark_announcements(ax: plt.Axes, df_announce: pd.DataFrame) -> None:
+    """Draw a vertical line on ``ax`` at every announcement ``Date``."""
+    for xc in df_announce["Date"]:
+        ax.axvline(x=xc, **ANNOUNCE_LINE_KW)
+
+
+def plot_single_or_grouped(
+    line_input: pd.DataFrame | LabelledSeries,
+    df_announce: pd.DataFrame,
+    *,
+    col_name: str,
+    title: str,
+    output_dir: Path,
+    name: str,
+) -> Path:
+    """Plot one DataFrame or a labelled group of them on a single axis."""
+    fig, ax = plt.subplots(figsize=WIDE_FIGSIZE)
+    if isinstance(line_input, Mapping):
+        for label, (df, color) in line_input.items():
+            ax.plot(df["Date"], df[col_name], label=label, color=color)
+        ax.legend()
+    else:
+        ax.plot(line_input["Date"], line_input[col_name])
+    _mark_announcements(ax, df_announce)
+    ax.set_title(title)
+    return _save(fig, output_dir, name)
+
+
+def _annotate_panel(ax: plt.Axes, text: str, *, x_pos: float = 0.05) -> None:
+    """Place a small inset title on a panel, mimicking the original style."""
+    ax.set_title(text, y=1.0, pad=-14, position=(x_pos, 0.6))
+
+
+def plot_two_panel_grouped(
+    top: LabelledSeries,
+    bottom: LabelledSeries,
+    df_announce: pd.DataFrame,
+    *,
+    top_col: str,
+    bottom_col: str,
+    labels: TwoPanelLabels,
+    output_dir: Path,
+    name: str,
+    bottom_inset_x: float = 0.05,
+) -> Path:
+    """Two stacked panels, each plotting a labelled group of series."""
+    fig, axes = plt.subplots(2, 1, sharex=True)
+    fig.subplots_adjust(hspace=0)
+
+    for label, (df, color) in top.items():
+        axes[0].plot(df["Date"], df[top_col], label=label, color=color)
+    for label, (df, color) in bottom.items():
+        axes[1].plot(df["Date"], df[bottom_col], label=label, color=color)
+    axes[1].legend()
+
+    for ax in axes:
+        _mark_announcements(ax, df_announce)
+
+    fig.set_size_inches(*WIDE_FIGSIZE)
+    fig.suptitle(labels.suptitle)
+    _annotate_panel(axes[0], labels.top)
+    _annotate_panel(axes[1], labels.bottom, x_pos=bottom_inset_x)
+    return _save(fig, output_dir, name)
+
+
+def plot_two_panel_single(
+    df: pd.DataFrame,
+    df_vol: pd.DataFrame,
+    df_announce: pd.DataFrame,
+    *,
+    labels: TwoPanelLabels,
+    output_dir: Path,
+    name: str,
+    top_baseline: float | None = None,
+    bottom_baseline: float | None = None,
+) -> Path:
+    """Two stacked panels, each plotting a single series (level + vol/returns)."""
+    fig, axes = plt.subplots(2, 1, sharex=True)
+    fig.subplots_adjust(hspace=0)
+    axes[0].plot(df["Date"], df["Close"])
+    axes[1].plot(df_vol["Date"], df_vol["vol"])
+
+    for ax in axes:
+        _mark_announcements(ax, df_announce)
+    if top_baseline is not None:
+        axes[0].axhline(top_baseline, color="lightgrey", zorder=1)
+    if bottom_baseline is not None:
+        axes[1].axhline(bottom_baseline, color="lightgrey", zorder=1)
+
+    fig.set_size_inches(*WIDE_FIGSIZE)
+    fig.suptitle(labels.suptitle)
+    _annotate_panel(axes[0], labels.top)
+    _annotate_panel(axes[1], labels.bottom)
+    return _save(fig, output_dir, name)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline orchestration
+# ---------------------------------------------------------------------------
+
+
+def _download_equities(start: dt.datetime, end: dt.datetime) -> dict[str, pd.DataFrame]:
+    """Fetch every configured equity index and reset its index to a column."""
+    return {
+        key: yf.download(symbol, start=start, end=end, progress=False).reset_index()
+        for key, symbol in EQUITY_TICKERS.items()
+    }
+
+
+def _load_all_libor(processor: DataProcessor) -> dict[str, pd.DataFrame]:
+    """Load every configured LIBOR tenor."""
+    return {
+        tenor: processor.load_multi_year(filename)
+        for tenor, filename in LIBOR_TENORS.items()
+    }
+
+
+def _build_labelled_series(
+    frames: Mapping[str, pd.DataFrame],
+    colors: Mapping[str, str],
+    year: int,
+) -> LabelledSeries:
+    """Slice each frame to ``year`` and pair it with its display colour."""
+    return {
+        label: (slice_by_year(df, year), colors[label])
+        for label, df in frames.items()
+    }
+
+
+def _yearly_equity_plots(
+    equities: Mapping[str, pd.DataFrame],
+    equities_vol: Mapping[str, pd.DataFrame],
+    announcements: pd.DataFrame,
+    year: int,
+    output_dir: Path,
+) -> None:
+    """Render the level / returns two-panel chart for every equity index."""
+    announce_year = slice_by_year(announcements, year)
+    for key, df in equities.items():
+        df_vol = equities_vol[key]
+        labels = TwoPanelLabels(
+            suptitle=f"{EQUITY_DISPLAY_NAMES[key]} Index during {year}",
+            top="Index",
+            bottom="Returns",
         )
-        plt.clf()
-        plt.close()
-
-    def generate_multi_graph_multi_line(
-        self, line_input_1, line_input_2, df_announce, line_name, col_name, y="all"
-    ):
-        """generate multiple line on 2 graphs on 1 figure with announcement mark date"""
-        fig, axs = plt.subplots(2, 1, sharex=True)
-        fig.subplots_adjust(hspace=0)
-
-        for item in line_input_1:
-            axs[0].plot(
-                line_input_1[item][0]["Date"],
-                line_input_1[item][0]["Close"],
-                label=item,
-                color=line_input_1[item][1],
-            )
-
-        for item in line_input_2:
-            axs[1].plot(
-                line_input_2[item][0]["Date"],
-                line_input_2[item][0][col_name],
-                label=item,
-                color=line_input_2[item][1],
-            )
-
-        axs[1].legend()
-
-        for xc in df_announce["Date"]:
-            axs[0].axvline(xc, color="red", ls="dotted")
-            axs[1].axvline(xc, color="red", ls="dotted")
-        fig.set_size_inches(15, 5)
-        fig.suptitle(f"LIBOR during {y}")
-        axs[0].set_title("Rates", y=1.0, pad=-14, position=(0.05, 0.6))
-        axs[1].set_title("Changes", y=1.0, pad=-14, position=(0.05, 0.6))
-        if y == 2017:
-            axs[1].set_title("Changes", y=1.0, pad=-14, position=(0.12, 0.6))
-        fig.savefig(
-            self.output_folder_path + "libor_vol" + "_" + str(y), bbox_inches="tight"
+        plot_two_panel_single(
+            slice_by_year(df, year),
+            slice_by_year(df_vol, year),
+            announce_year,
+            labels=labels,
+            output_dir=output_dir,
+            name=f"{key}_{year}",
+            bottom_baseline=0,
         )
-        fig.clear(True)
-        plt.close()
-
-    def generate_multi_graph(self, df, df_vol, df_announce, line_name, y):
-        """generate 1 line 2 graphs on 1 figure with announcement mark date"""
-        fig, axs = plt.subplots(2, 1, sharex=True)
-        fig.subplots_adjust(hspace=0)
-        axs[0].plot(df["Date"], df["Close"])
-        axs[1].plot(df_vol["Date"], df_vol["vol"])
-        for xc in df_announce["Date"]:
-            axs[0].axvline(xc, color="red", ls="dotted")
-            axs[1].axvline(xc, color="red", ls="dotted")
-        if line_name in ["reer_vol"]:
-            axs[0].axhline(100, color="lightgrey", zorder=1)
-        if line_name in ["ftse", "s&p", "euro", "reer_vol"]:
-            axs[1].axhline(0, color="lightgrey", zorder=1)
-        fig.set_size_inches(15, 5)
-        if line_name == "reer_vol":
-            fig.suptitle("GBP REER from 2016 to 2021")
-            axs[0].set_title("Index", y=1.0, pad=-14, position=(0.05, 0.6))
-            axs[1].set_title("Changes", y=1.0, pad=-14, position=(0.05, 0.6))
-        else:
-            if line_name == "ftse":
-                _name = "FTSE 100"
-            if line_name == "s&p":
-                _name = "S&P 500"
-            if line_name == "euro":
-                _name = "EuroStoxx 50"
-            fig.suptitle(f"{_name} Index during {y}")
-            axs[0].set_title("Index", y=1.0, pad=-14, position=(0.05, 0.6))
-            axs[1].set_title("Returns", y=1.0, pad=-14, position=(0.05, 0.6))
-        fig.savefig(
-            self.output_folder_path + line_name + "_" + str(y), bbox_inches="tight"
-        )
-        fig.clear(True)
-        plt.close()
-        del fig
 
 
-def main():
-    absolute_path = os.path.abspath(__file__)
-    raw_data_folder_path = os.path.dirname(absolute_path) + "/raw_data/"
-    output_folder_path = os.path.dirname(absolute_path) + "/output_graph/"
-
-    # Create output folder if it doesn't exist
-    if not os.path.exists(output_folder_path):
-        os.makedirs(output_folder_path)
-
-    data_processor = DataProcessor(raw_data_folder_path, output_folder_path)
-    graph_generator = GraphGenerator(output_folder_path)
-
-    # Data for equity market
-    start = dt.datetime(2016, 1, 1)
-    end = dt.datetime(2022, 12, 31)
-    ftse = yf.download("^FTSE", start, end).reset_index()
-    s_and_p = yf.download("^GSPC", start, end).reset_index()
-    eurostoxx = yf.download("^STOXX50E", start, end).reset_index()
-
-    # Data for LIBOR rate
-    libor_on = data_processor.get_multi_data("LIBORUSDON.csv")
-    libor_1m = data_processor.get_multi_data("LIBORUSD1M.csv")
-    libor_3m = data_processor.get_multi_data("LIBORUSD3M.csv")
-    libor_6m = data_processor.get_multi_data("LIBORUSD6M.csv")
-    libor_12m = data_processor.get_multi_data("LIBORUSD12M.csv")
-
-    # Data for REER
-    reer = data_processor.get_raw_data("REER.xlsx")
-
-    # Generate returns
-    ftse_vol = data_processor.generate_volatility(ftse)
-    s_and_p_vol = data_processor.generate_volatility(s_and_p)
-    eurostoxx_vol = data_processor.generate_volatility(eurostoxx)
-    libor_on_vol = data_processor.generate_volatility(libor_on)
-    libor_1m_vol = data_processor.generate_volatility(libor_1m)
-    libor_3m_vol = data_processor.generate_volatility(libor_3m)
-    libor_6m_vol = data_processor.generate_volatility(libor_6m)
-    libor_12m_vol = data_processor.generate_volatility(libor_12m)
-    reer_vol = data_processor.generate_volatility(reer)
-
-    # Other data
-    google = data_processor.get_raw_data("google-search.csv")
-    announce = data_processor.get_raw_data("announcement.xlsx")
-
-    # Graphical Analysis
-    for y in range(2016, 2021):
-        filter_annouce = data_processor.filter_dataframe(announce, y)
-        # Equity market filter
-        for line_name in ["ftse", "s&p", "euro"]:
-            if line_name == "ftse":
-                df_vol = ftse_vol.copy()
-                filter_df = data_processor.filter_dataframe(ftse, y)
-            elif line_name == "s&p":
-                df_vol = s_and_p_vol.copy()
-                filter_df = data_processor.filter_dataframe(s_and_p, y)
-            elif line_name == "euro":
-                df_vol = eurostoxx_vol.copy()
-                filter_df = data_processor.filter_dataframe(eurostoxx, y)
-            filter_df_vol = data_processor.filter_dataframe(df_vol, y)
-            graph_generator.generate_multi_graph(
-                filter_df, filter_df_vol, filter_annouce, line_name, y
-            )
-        print(f"Finished generating equity market in {y}")
-
-        # Rate filter
-        filter_libor_on = data_processor.filter_dataframe(libor_on, y)
-        filter_libor_1m = data_processor.filter_dataframe(libor_1m, y)
-        filter_libor_3m = data_processor.filter_dataframe(libor_3m, y)
-        filter_libor_6m = data_processor.filter_dataframe(libor_6m, y)
-        filter_libor_12m = data_processor.filter_dataframe(libor_12m, y)
-        libor_dict = {
-            "ON": [filter_libor_on, "blue"],
-            "1M": [filter_libor_1m, "green"],
-            "3M": [filter_libor_3m, "pink"],
-            "6M": [filter_libor_6m, "yellow"],
-            "12M": [filter_libor_12m, "grey"],
-        }
-        filter_libor_on_vol = data_processor.filter_dataframe(libor_on_vol, y)
-        filter_libor_1m_vol = data_processor.filter_dataframe(libor_1m_vol, y)
-        filter_libor_3m_vol = data_processor.filter_dataframe(libor_3m_vol, y)
-        filter_libor_6m_vol = data_processor.filter_dataframe(libor_6m_vol, y)
-        filter_libor_12m_vol = data_processor.filter_dataframe(libor_12m_vol, y)
-        libor_dict_vol = {
-            "ON": [filter_libor_on_vol, "blue"],
-            "1M": [filter_libor_1m_vol, "green"],
-            "3M": [filter_libor_3m_vol, "pink"],
-            "6M": [filter_libor_6m_vol, "yellow"],
-            "12M": [filter_libor_12m_vol, "grey"],
-        }
-        graph_generator.generate_multi_graph_multi_line(
-            libor_dict, libor_dict_vol, filter_annouce, "libor_vol", "vol", y
-        )
-        print(f"Finished generating libor rate volatility in {y}")
-
-    # Plot graph for all period
-    filter_annouce = data_processor.filter_dataframe(announce, 2016, 2021)
-    filter_reer = data_processor.filter_dataframe(reer, 2016, 2021)
-    filter_reer_vol = data_processor.filter_dataframe(reer_vol, 2016, 2021)
-    graph_generator.generate_multi_graph(
-        filter_reer, filter_reer_vol, filter_annouce, "reer_vol", "all"
+def _yearly_libor_plot(
+    libor: Mapping[str, pd.DataFrame],
+    libor_vol: Mapping[str, pd.DataFrame],
+    announcements: pd.DataFrame,
+    year: int,
+    output_dir: Path,
+) -> None:
+    """Render the LIBOR rates / changes two-panel chart for a single year."""
+    rates_by_year = _build_labelled_series(libor, LIBOR_COLORS, year)
+    vol_by_year = _build_labelled_series(libor_vol, LIBOR_COLORS, year)
+    labels = TwoPanelLabels(
+        suptitle=f"LIBOR during {year}", top="Rates", bottom="Changes"
     )
-    print(f"Finished generating REER")
-
-    filter_google = data_processor.filter_dataframe(google, 2016, 2021)
-    graph_generator.generate_graph(
-        filter_google, filter_annouce, "google", "Value", "all"
+    # Year 2017's bottom-panel inset needed manual nudging in the original.
+    bottom_inset_x = 0.12 if year == 2017 else 0.05
+    plot_two_panel_grouped(
+        rates_by_year,
+        vol_by_year,
+        slice_by_year(announcements, year),
+        top_col="Close",
+        bottom_col="vol",
+        labels=labels,
+        output_dir=output_dir,
+        name=f"libor_vol_{year}",
+        bottom_inset_x=bottom_inset_x,
     )
-    print(f"Finished generating google search volume\n")
 
+
+def run(
+    raw_data_dir: Path = RAW_DATA_DIR,
+    output_dir: Path = OUTPUT_DIR,
+    *,
+    start_year: int = ANALYSIS_START_YEAR,
+    end_year: int = ANALYSIS_END_YEAR,
+) -> None:
+    """Run the full graphical-analysis pipeline.
+
+    Args:
+        raw_data_dir: Directory holding the ``raw_data`` CSV/XLSX files.
+        output_dir: Directory to write generated charts into.
+        start_year: First analysis year (inclusive).
+        end_year: Last analysis year (inclusive).
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    processor = DataProcessor(raw_data_dir)
+
+    equities = _download_equities(
+        dt.datetime(start_year, 1, 1), dt.datetime(end_year + 1, 12, 31)
+    )
+    libor = _load_all_libor(processor)
+    reer = processor.load("REER.xlsx")
+    google = processor.load("google-search.csv")
+    announcements = processor.load("announcement.xlsx")
+
+    equities_vol = {key: add_volatility(df) for key, df in equities.items()}
+    libor_vol = {tenor: add_volatility(df) for tenor, df in libor.items()}
+    reer_vol = add_volatility(reer)
+
+    # Per-year equity and LIBOR plots. The original loop stopped at 2020
+    # inclusive (range(2016, 2021)); preserve that here.
+    for year in range(start_year, end_year):
+        _yearly_equity_plots(equities, equities_vol, announcements, year, output_dir)
+        print(f"Finished generating equity market in {year}")
+        _yearly_libor_plot(libor, libor_vol, announcements, year, output_dir)
+        print(f"Finished generating libor rate volatility in {year}")
+
+    # Cross-period charts (REER index/changes and Google Trends).
+    announce_all = slice_by_year(announcements, start_year, end_year)
+    plot_two_panel_single(
+        slice_by_year(reer, start_year, end_year),
+        slice_by_year(reer_vol, start_year, end_year),
+        announce_all,
+        labels=TwoPanelLabels(
+            suptitle="GBP REER from 2016 to 2021",
+            top="Index",
+            bottom="Changes",
+        ),
+        output_dir=output_dir,
+        name="reer_vol_all",
+        top_baseline=100,
+        bottom_baseline=0,
+    )
+    print("Finished generating REER")
+
+    plot_single_or_grouped(
+        slice_by_year(google, start_year, end_year),
+        announce_all,
+        col_name="Value",
+        title="Google search 'BREXIT'",
+        output_dir=output_dir,
+        name="google_value_all",
+    )
+    print("Finished generating google search volume\n")
     print("Finished generating all graphs!")
 
 
+def main() -> int:
+    """Default entry point."""
+    run()
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
