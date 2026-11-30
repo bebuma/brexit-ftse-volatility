@@ -23,7 +23,7 @@ import yfinance as yf
 
 PROJECT_DIR: Final[Path] = Path(__file__).resolve().parent
 RAW_DATA_DIR: Final[Path] = PROJECT_DIR / "raw_data"
-OUTPUT_DIR: Final[Path] = PROJECT_DIR / "output_graph"
+OUTPUT_DIR: Final[Path] = PROJECT_DIR / "output_charts"
 
 WIDE_FIGSIZE: Final[tuple[int, int]] = (15, 5)
 ANNOUNCE_LINE_KW: Final[Mapping[str, object]] = {

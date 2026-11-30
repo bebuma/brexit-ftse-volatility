@@ -2,14 +2,14 @@
 
 <!--
 # Change Log
-- 2026-11-30: Renamed `graph_analysis.py` to `market_charts.py` for clarity.
+- 2026-11-30: Renamed `graph_analysis.py` to `market_charts.py` and aligned the chart output directory.
 - 2026-11-30: Added an offline event study with two benchmarks, three horizons, and a realised-volatility comparison.
 - 2026-11-30: Added the June 2016 event summary, chart, and reproduction steps.
 -->
 
 The FTSE 100 closed **3.15% lower** on 24 June 2016, the day the UK referendum result was declared. By the fifth session it had recovered to **2.62% above** its 23 June close. Over the 20 sessions starting on result day, FTSE realised volatility was **25.17% annualised**, up from **18.27%** in the preceding 20 sessions. [UK Electoral Commission report](https://www.electoralcommission.org.uk/research-reports-and-data/our-reports-and-data-past-elections-and-referendums/report-23-june-2016-referendum-uks-membership-european-union)
 
-![FTSE 100, EURO STOXX 50, and S&P 500 closes from 23 to 30 June 2016, each indexed to 100 at the 23 June close.](output_graph/brexit_event_window.png)
+![FTSE 100, EURO STOXX 50, and S&P 500 closes from 23 to 30 June 2016, each indexed to 100 at the 23 June close.](output_charts/brexit_event_window.png)
 
 ## What changes with the benchmark?
 
@@ -41,15 +41,15 @@ python3 -m unittest test_event_study
 The calculations and tests use only the Python standard library. With Matplotlib installed, regenerate the chart with:
 
 ```sh
-python3 event_study.py --chart output_graph/brexit_event_window.png
+python3 event_study.py --chart output_charts/brexit_event_window.png
 ```
 
 ## Explore the volatility analysis
 
-- [`market_charts.py`](market_charts.py) adds daily returns to market series and plots them around dates in the project’s announcements file. See the [full-year FTSE chart](output_graph/ftse_2016.png) for the wider 2016 context.
+- [`market_charts.py`](market_charts.py) adds daily returns to market series and plots them around dates in the project’s announcements file. See the [full-year FTSE chart](output_charts/ftse_2016.png) for the wider 2016 context.
 - [`garch_analysis.py`](garch_analysis.py) fits a GARCH(3,3) model with skewed Student-t innovations to daily FTSE 100 returns. It produces [conditional volatility and return plots](output_garch/garch_plot.png), diagnostics, and simulated return paths.
 
-To rerun the full pipelines with live historical downloads, install the dependencies and run the scripts from the repository root. Their outputs go to `output_graph/` and `output_garch/`.
+To rerun the full pipelines with live historical downloads, install the dependencies and run the scripts from the repository root. Their outputs go to `output_charts/` and `output_garch/`.
 
 ```sh
 python3 -m pip install pandas numpy yfinance matplotlib arch statsmodels openpyxl
