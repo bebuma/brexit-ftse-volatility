@@ -2,6 +2,7 @@
 
 <!--
 # Change Log
+- 2026-11-30: Renamed `graph_analysis.py` to `market_charts.py` for clarity.
 - 2026-11-30: Added an offline event study with two benchmarks, three horizons, and a realised-volatility comparison.
 - 2026-11-30: Added the June 2016 event summary, chart, and reproduction steps.
 -->
@@ -45,14 +46,14 @@ python3 event_study.py --chart output_graph/brexit_event_window.png
 
 ## Explore the volatility analysis
 
-- [`graph_analysis.py`](graph_analysis.py) adds daily returns to market series and plots them around dates in the project’s announcements file. See the [full-year FTSE chart](output_graph/ftse_2016.png) for the wider 2016 context.
+- [`market_charts.py`](market_charts.py) adds daily returns to market series and plots them around dates in the project’s announcements file. See the [full-year FTSE chart](output_graph/ftse_2016.png) for the wider 2016 context.
 - [`garch_analysis.py`](garch_analysis.py) fits a GARCH(3,3) model with skewed Student-t innovations to daily FTSE 100 returns. It produces [conditional volatility and return plots](output_garch/garch_plot.png), diagnostics, and simulated return paths.
 
 To rerun the full pipelines with live historical downloads, install the dependencies and run the scripts from the repository root. Their outputs go to `output_graph/` and `output_garch/`.
 
 ```sh
 python3 -m pip install pandas numpy yfinance matplotlib arch statsmodels openpyxl
-python3 graph_analysis.py
+python3 market_charts.py
 python3 garch_analysis.py
 ```
 
